@@ -1,0 +1,17 @@
+[package]
+name = "file-transfer"
+description = "Resumable file transfer (libfw) with SFTP/SCP fallback (remotefs-rs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+libfw-client.workspace = true
+remotefs.workspace = true
+remotefs-ssh.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-io = "0.3"
+thiserror.workspace = true
+tracing.workspace = true

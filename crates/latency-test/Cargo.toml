@@ -1,0 +1,12 @@
+[package]
+name = "latency-test"
+description = "Capture-to-encode latency diagnostic for the remote desktop pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+streaming = { path = "../streaming" }
+virtual-display = { path = "../virtual-display" }
+tokio.workspace = true
+crossbeam-channel = "0.5"
