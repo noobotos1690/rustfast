@@ -6,6 +6,7 @@
 //! first real screen lands.
 
 use std::net::{SocketAddr, UdpSocket};
+pub mod input;
 pub mod rtsp;
 
 use std::path::PathBuf;
@@ -220,5 +221,124 @@ pub fn udp_video_decode_loop(
                 got_data = false;
             }
         }
+    }
+}
+
+/// Decoded audio chunk (interleaved s16 PCM).
+pub struct DecodedAudio {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub pcm: Vec<i16>,
+}
+
+/// Multi-stream receive loops for a negotiated GameStream session (Step 2).
+/// Spawns video (H.264→RGBA), audio (Opus→PCM), and control (raw packets)
+/// threads against `host:ports`. ENet reliability for control is NOT yet
+/// implemented — packets arrive as raw UDP datagrams.
+pub fn stream_decode_loop(
+    host: SocketAddr,
+    ports: rtsp::StreamPorts,
+    stop: Arc<AtomicBool>,
+    mut on_frame: impl FnMut(DecodedFrame) + Send + 'static,
+    mut on_audio: impl FnMut(DecodedAudio) + Send + 'static,
+    mut on_control: impl FnMut(Vec<u8>) + Send + 'static,
+) {
+    use std::net::UdpSocket;
+
+    let video_stop = stop.clone();
+    let host_v = host;
+    std::thread::spawn(move || {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            udp_video_decode_loop(sock, SocketAddr::new(host_v.ip(), ports.video), video_stop, on_frame);
+        }
+    });
+
+    let audio_stop = stop.clone();
+    let host_a = host;
+    std::thread::spawn(move || {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            opus_decode_loop(sock, SocketAddr::new(host_a.ip(), ports.audio), audio_stop, on_audio);
+        }
+    });
+
+    let control_stop = stop;
+    std::thread::spawn(move || {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            control_recv_loop(sock, SocketAddr::new(host.ip(), ports.control), control_stop, on_control);
+        }
+    });
+}
+
+/// Opus → s16 PCM decode loop (audio track).
+fn opus_decode_loop(
+    sock: UdpSocket,
+    _host: SocketAddr,
+    stop: Arc<AtomicBool>,
+    mut on_audio: impl FnMut(DecodedAudio),
+) {
+    use ffmpeg_next::codec;
+    use ffmpeg_next::util::frame;
+
+    let _ = ffmpeg_next::init();
+    let Some(c) = codec::decoder::find_by_name("libopus").or_else(|| codec::decoder::find_by_name("opus")) else {
+        return;
+    };
+    let ctx = codec::context::Context::new_with_codec(c);
+    let Ok(mut dec) = ctx.decoder().open() else { return };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        if stop.load(Ordering::SeqCst) { return; }
+        match sock.recv(&mut buf) {
+            Ok(0) | Err(_) => continue,
+            Ok(n) => {
+                let mut pkt = ffmpeg_next::Packet::copy(&buf[..n]);
+                pkt.set_stream(0);
+                if dec.send_packet(&pkt).is_err() { continue; }
+                loop {
+                    let mut f = frame::Audio::empty();
+                    match dec.receive_frame(&mut f) {
+                        Ok(()) => {
+                            let ch = f.channels() as usize;
+                            let n_samples = f.samples() * ch;
+                            let data = f.data(0);
+                            let mut pcm = Vec::with_capacity(n_samples);
+                            for i in 0..n_samples {
+                                let s = i16::from_ne_bytes([data[i * 2], data[i * 2 + 1]]);
+                                pcm.push(s);
+                            }
+                            on_audio(DecodedAudio {
+                                sample_rate: f.rate(),
+                                channels: f.channels(),
+                                pcm,
+                            });
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Raw control-channel receiver — forwards datagrams (ENet payloads once
+/// the ENet layer lands; today these are Sunshine control packets).
+fn control_recv_loop(
+    sock: UdpSocket,
+    host: SocketAddr,
+    stop: Arc<AtomicBool>,
+    mut on_control: impl FnMut(Vec<u8>),
+) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        if stop.load(Ordering::SeqCst) { return; }
+        match sock.recv_from(&mut buf) {
+            Ok((n, _)) => on_control(buf[..n].to_vec()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => {}
+        }
+        let _ = host;
     }
 }
