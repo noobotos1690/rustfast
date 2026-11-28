@@ -5,7 +5,11 @@
 //! Rust desktop apps) is intentionally not pulled in yet — add it when the
 //! first real screen lands.
 
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use file_transfer::{remote_fs::SshTransfer, resumable::LibfwTransfer, RemoteTarget, SshCredentials, TransferEngine};
 use streaming::{primary_capture, ScreenCapture};
@@ -100,5 +104,119 @@ impl RemoteSession {
             displays.commit().await?;
         }
         Ok(())
+    }
+}
+
+/// One decoded video frame (RGBA, tightly packed rows).
+pub struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8 bytes, `width * 4` bytes per row.
+    pub rgba: Vec<u8>,
+}
+
+/// Viewer-side video receive loop: HELLO the host, then decode H.264 datagrams
+/// into RGBA frames, handing each to `on_frame`.
+///
+/// Re-sends HELLO every 500 ms until the first datagram arrives, and treats
+/// receive errors as transient — Windows reports `WSAECONNRESET` on UDP
+/// sockets that sent into a closed port, which must not tear the loop down.
+pub fn udp_video_decode_loop(
+    sock: UdpSocket,
+    host: SocketAddr,
+    stop: Arc<AtomicBool>,
+    mut on_frame: impl FnMut(DecodedFrame),
+) {
+    use ffmpeg_next::codec;
+    use ffmpeg_next::format::Pixel as FfPixel;
+    use ffmpeg_next::software::scaling::{self, Flags as ScaleFlags};
+    use ffmpeg_next::util::frame;
+
+    let _ = ffmpeg_next::init();
+    let Some(codec) = codec::decoder::find_by_name("h264") else {
+        return;
+    };
+    let ctx = codec::context::Context::new_with_codec(codec);
+    let Ok(mut dec) = ctx.decoder().open() else {
+        return;
+    };
+    let mut scaler: Option<scaling::Context> = None;
+    let mut buf = vec![0u8; 1 << 20];
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+
+    let mut got_data = false;
+    let mut last_hello = Instant::now();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if !got_data && last_hello.elapsed() >= Duration::from_millis(500) {
+            let _ = sock.send_to(b"HELLO", host);
+            last_hello = Instant::now();
+        }
+        match sock.recv(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                got_data = true;
+                let mut pkt = ffmpeg_next::Packet::copy(&buf[..n]);
+                pkt.set_stream(0);
+                if dec.send_packet(&pkt).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut f = frame::Video::empty();
+                    match dec.receive_frame(&mut f) {
+                        Ok(()) => {
+                            let (w, h) = (f.width(), f.height());
+                            if w == 0 || h == 0 {
+                                break;
+                            }
+                            if scaler.is_none() {
+                                scaler = scaling::Context::get(
+                                    f.format(),
+                                    w,
+                                    h,
+                                    FfPixel::RGBA,
+                                    w,
+                                    h,
+                                    ScaleFlags::BILINEAR,
+                                )
+                                .ok();
+                            }
+                            let Some(sc) = scaler.as_mut() else { break };
+                            let mut out = frame::Video::new(FfPixel::RGBA, w, h);
+                            if sc.run(&f, &mut out).is_err() {
+                                break;
+                            }
+                            let stride = out.stride(0) as usize;
+                            let row = w as usize * 4;
+                            let mut rgba = vec![0u8; row * h as usize];
+                            let data = out.data(0);
+                            for y in 0..h as usize {
+                                rgba[y * row..y * row + row]
+                                    .copy_from_slice(&data[y * stride..y * stride + row]);
+                            }
+                            on_frame(DecodedFrame {
+                                width: w,
+                                height: h,
+                                rgba,
+                            });
+                        }
+                        Err(_) => break, // EAGAIN: decoder buffer drained
+                    }
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                // Read-timeout poll: keeps the stop flag responsive.
+            }
+            Err(_) => {
+                // ConnectionReset (HELLO hit a closed port) or other transient
+                // error — resume HELLOs until data flows again.
+                got_data = false;
+            }
+        }
     }
 }

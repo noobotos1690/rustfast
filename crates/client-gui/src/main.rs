@@ -4,10 +4,11 @@
 //! and exposes libfw file transfer + virtual display management.
 //! Client mode: connects to a peer for SFTP file transfer.
 //!
-//! NOTE: the video transport layer is not wired yet — this build proves the
-//! capture/encode pipeline and session management end to end.
+//! Video transport: raw UDP on the LAN. The host listens on a fixed port
+//! (`listen_port`, default 9000); clients HELLO that address and the host
+//! replies to the HELLO's source. No encryption or authentication yet.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::net::UdpSocket;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -24,6 +25,8 @@ enum Mode {
 struct App {
     mode: Mode,
     peer: String,
+    /// UDP port the host listens on for video clients.
+    listen_port: String,
     libfw_url: String,
     libfw_token: String,
     ssh_user: String,
@@ -47,12 +50,19 @@ impl App {
         let url = self.libfw_url.clone();
         let token = self.libfw_token.clone();
         let peer = self.peer.clone();
+        let port_raw = self.listen_port.trim().to_string();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             rt.block_on(async move {
+                let listen_port: u16 = port_raw.parse().unwrap_or(9000);
+                if port_raw.parse::<u16>().is_err() {
+                    let _ = tx.send(format!(
+                        "host: invalid listen port {port_raw:?} — using {listen_port}"
+                    ));
+                }
                 let _ = tx.send("host: creating session...".into());
                 let mut session = match client_gui::RemoteSession::host_session(&url, &token).await {
                     Ok(s) => s,
@@ -61,24 +71,36 @@ impl App {
                         return;
                     }
                 };
+                if session.capture.is_none() {
+                    let _ = tx.send("host: no capture backend available on this machine".into());
+                    return;
+                }
                 let _ = tx.send("host: session up — capture+encode loop starting".into());
 
-                // Encoder is created lazily once we know frame dimensions.
-                // UDP transport: learn client addr via HELLO, else use --peer.
-                let udp = UdpSocket::bind("0.0.0.0:0").ok();
-                udp.as_ref().map(|s| s.set_nonblocking(true).ok());
+                // UDP transport: host listens on a fixed port; clients HELLO it
+                // and the host replies to the HELLO's source address.
+                let udp = match UdpSocket::bind(("0.0.0.0", listen_port)) {
+                    Ok(u) => {
+                        let _ = tx.send(format!(
+                            "host: UDP listening on 0.0.0.0:{listen_port} — point the client's peer at <this machine's IP>:{listen_port}"
+                        ));
+                        u
+                    }
+                    Err(e) => {
+                        let _ = tx.send(format!("host: UDP bind on {listen_port} failed: {e}"));
+                        return;
+                    }
+                };
+                udp.set_nonblocking(true).ok();
                 let peer_addr = peer.parse().ok();
                 let mut client_addr: Option<std::net::SocketAddr> = None;
                 let mut hello_buf = [0u8; 64];
 
                 let mut encoder: Option<streaming::H264Encoder> = None;
                 let mut frames = 0u64;
+                let mut send_errs = 0u64;
                 let mut fps_t = Instant::now();
                 while !stop.load(Ordering::SeqCst) {
-                    if session.capture.is_none() {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
                     if encoder.is_none() {
                         // Probe dimensions via a first capture.
                         let cap = session.capture.as_mut().unwrap();
@@ -110,28 +132,27 @@ impl App {
                     }
                     let enc = encoder.as_mut().unwrap();
                     // Poll for client HELLO (nonblocking).
-                    if let Some(u) = udp.as_ref() {
-                        if let Ok((n, src)) = u.recv_from(&mut hello_buf) {
-                            if &hello_buf[..n] == b"HELLO" {
-                                client_addr = Some(src);
-                                let _ = tx.send(format!("host: client at {src}"));
-                            }
+                    if let Ok((n, src)) = udp.recv_from(&mut hello_buf) {
+                        if &hello_buf[..n] == b"HELLO" {
+                            client_addr = Some(src);
+                            let _ = tx.send(format!("host: client at {src}"));
                         }
                     }
                     let target = client_addr.or(peer_addr);
 
                     match session.encode_frame(enc) {
                         Ok(pkts) => {
-                            if let (Some(u), Some(dst)) = (udp.as_ref(), target) {
+                            if let Some(dst) = target {
                                 for p in &pkts {
-                                    let _ = u.send_to(&p.data, dst);
+                                    if udp.send_to(&p.data, dst).is_err() {
+                                        send_errs += 1;
+                                    }
                                 }
                             }
                             frames += 1;
                             if fps_t.elapsed() >= Duration::from_secs(1) {
                                 let _ = tx.send(format!(
-                                    "host: {} fps, {} packets/s",
-                                    frames,
+                                    "host: {frames} fps, {} pkts, {send_errs} send-err",
                                     pkts.len()
                                 ));
                                 frames = 0;
@@ -151,30 +172,54 @@ impl App {
 
     fn connect_client(&mut self) {
         self.running = true;
+        self.stop.store(false, Ordering::SeqCst);
         let stop = self.stop.clone();
         let tx = self.log_tx.clone();
-        let host = self.peer.clone();
+        let dst = match self.peer.trim().parse::<std::net::SocketAddr>() {
+            Ok(a) => a,
+            Err(_) => {
+                let _ = tx.send(
+                    "client: peer must be \"IP:PORT\" of the host, e.g. 192.168.1.10:9000".into(),
+                );
+                self.running = false;
+                return;
+            }
+        };
+        let host = self.peer.trim().to_string();
         let user = self.ssh_user.clone();
         let pass = self.ssh_pass.clone();
         let frame_tx = self.frame_tx.clone();
         std::thread::spawn(move || {
             let creds = SshCredentials::password(user, pass);
-            let session = client_gui::RemoteSession::viewer_session(&host.clone(), creds);
+            let session = client_gui::RemoteSession::viewer_session(&host, creds);
             let _ = tx.send(format!("client: viewer session to {host} established (SFTP transfers ready)"));
             drop(session);
 
-            // Video: UDP decode loop — HELLO to host, then decode H.264 → RGBA.
+            // Video: HELLO the host, then decode H.264 → RGBA (loop lives in
+            // the library so tests can drive it headlessly).
             match UdpSocket::bind("0.0.0.0:0") {
                 Ok(sock) => {
-                    if let Ok(dst) = host.parse::<std::net::SocketAddr>() {
-                        let _ = sock.send_to(b"HELLO", dst);
-                        let _ = tx.send("client: requesting video stream...".into());
-                        decode_loop(sock, frame_tx);
-                    }
+                    let _ = tx.send(format!("client: requesting video stream from {dst}..."));
+                    let frames_in = Arc::new(AtomicUsize::new(0));
+                    let fi = frames_in.clone();
+                    client_gui::udp_video_decode_loop(sock, dst, stop, move |f| {
+                        fi.fetch_add(1, Ordering::Relaxed);
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [f.width as usize, f.height as usize],
+                            &f.rgba,
+                        );
+                        let _ = frame_tx.send(img);
+                    });
+                    let n = frames_in.load(Ordering::Relaxed);
+                    let hint = if n == 0 {
+                        " — nothing arrived: is the host running (Start hosting), port correct, and UDP 9000 allowed through its firewall?"
+                    } else {
+                        ""
+                    };
+                    let _ = tx.send(format!("client: video stream ended ({n} frames received){hint}"));
                 }
                 Err(e) => { let _ = tx.send(format!("client: udp bind failed: {e}")); }
             }
-            let _ = stop;
         });
     }
 }
@@ -231,8 +276,15 @@ impl eframe::App for App {
             ui.heading("Connection");
             ui.label("Peer address / ID:");
             ui.text_edit_singleline(&mut self.peer);
+            if self.mode == Mode::Client {
+                ui.small("host IP:PORT, e.g. 192.168.1.10:9000");
+            }
 
             if self.mode == Mode::Host {
+                ui.separator();
+                ui.heading("Host settings");
+                ui.label("UDP listen port:");
+                ui.text_edit_singleline(&mut self.listen_port);
                 ui.separator();
                 ui.heading("libfw transfer server");
                 ui.text_edit_singleline(&mut self.libfw_url);
@@ -245,14 +297,21 @@ impl eframe::App for App {
             }
 
             ui.separator();
-            ui.small("Video transport (WebRTC/signaling) is not wired yet — capture+encode stats only.");
+            ui.small("Video: raw UDP over LAN — host listens on its port; no encryption/auth yet.");
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.mode == Mode::Client {
                 if let Some(tex) = &self.screen_tex {
-                    let size = tex.size_vec2();
-                    ui.add(egui::Image::new((tex.id(), size)).fit_to_exact_size(size));
+                    // Scale the remote frame to fit the panel (keep aspect
+                    // ratio), reserving room for the log below.
+                    let native = tex.size_vec2();
+                    let avail = ui.available_size();
+                    let log_reserve = (avail.y * 0.4).min(160.0);
+                    let max_h = (avail.y - log_reserve).max(100.0);
+                    let scale = (avail.x / native.x).min(max_h / native.y);
+                    let size = native * scale;
+                    ui.add(egui::Image::new((tex.id(), size)));
                 } else {
                     ui.label("Waiting for video stream...");
                 }
@@ -272,69 +331,13 @@ impl eframe::App for App {
     }
 }
 
-/// UDP receive → ffmpeg H.264 decode → RGBA ColorImage.
-fn decode_loop(sock: UdpSocket, tx: mpsc::Sender<egui::ColorImage>) {
-    use ffmpeg_next::codec;
-    use ffmpeg_next::format::Pixel as FfPixel;
-    use ffmpeg_next::software::scaling::{self, Flags as ScaleFlags};
-    use ffmpeg_next::util::frame;
-
-    let _ = ffmpeg_next::init();
-    let codec = match codec::decoder::find_by_name("h264") {
-        Some(c) => c,
-        None => return,
-    };
-    let ctx = codec::context::Context::new_with_codec(codec);
-    // decoder::Decoder::open consumes self; ctx.decoder() yields it by value.
-    let mut dec = match ctx.decoder().open() {
-        Ok(o) => o,
-        Err(_) => return,
-    };
-    let mut scaler: Option<scaling::Context> = None;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = match sock.recv(&mut buf) { Ok(n) => n, Err(_) => break };
-        let mut pkt = ffmpeg_next::Packet::copy(&buf[..n]);
-        pkt.set_stream(0);
-        if dec.send_packet(&pkt).is_err() { continue; }
-        loop {
-            let mut f = frame::Video::empty();
-            match dec.receive_frame(&mut f) {
-                Ok(()) => {
-                    let (w, h) = (f.width(), f.height());
-                    if w == 0 || h == 0 { break; }
-                    if scaler.is_none() {
-                        scaler = scaling::Context::get(
-                            f.format(), w, h, FfPixel::RGBA, w, h, ScaleFlags::BILINEAR,
-                        ).ok();
-                    }
-                    let Some(sc) = scaler.as_mut() else { break };
-                    let mut out = frame::Video::new(FfPixel::RGBA, w, h);
-                    if sc.run(&f, &mut out).is_err() { break; }
-                    let stride = out.stride(0) as usize;
-                    let row = w as usize * 4;
-                    let mut img = vec![0u8; row * h as usize];
-                    let data = out.data(0);
-                    for y in 0..h as usize {
-                        img[y * row..y * row + row]
-                            .copy_from_slice(&data[y * stride..y * stride + row]);
-                    }
-                    if tx.send(egui::ColorImage::from_rgba_unmultiplied(
-                        [w as usize, h as usize], &img,
-                    )).is_err() { return; }
-                }
-                Err(_) => break,
-            }
-        }
-    }
-}
-
 fn main() -> eframe::Result<()> {
     let (tx, rx) = mpsc::channel();
     let (frame_tx, frame_rx) = mpsc::channel();
     let app = App {
         mode: Mode::Host,
         peer: String::new(),
+        listen_port: "9000".into(),
         libfw_url: "http://127.0.0.1:8080".into(),
         libfw_token: String::new(),
         ssh_user: String::new(),

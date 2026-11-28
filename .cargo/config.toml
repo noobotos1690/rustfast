@@ -1,4 +1,6 @@
 # FFmpeg dev files for ffmpeg-sys-next (used by the `streaming` crate).
 # BtbN shared build: headers + MSVC import libraries + DLLs (for running).
 [env]
-FFMPEG_DIR = { value = "O:/Desktop/Devin Test/Rustfast/third_party/ffmpeg/btbn-81/ffmpeg-n8.1-latest-win64-gpl-shared-8.1", relative = false }
+FFMPEG_DIR = { value = "third_party/ffmpeg/btbn-81/ffmpeg-n8.1-latest-win64-gpl-shared-8.1", relative = true }
+# libclang for bindgen (ffmpeg-sys-next bindings); extracted from the PyPI `libclang` wheel (16.0.6).
+LIBCLANG_PATH = { value = "third_party/libclang", relative = true }
