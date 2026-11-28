@@ -6,6 +6,8 @@
 //! first real screen lands.
 
 use std::net::{SocketAddr, UdpSocket};
+pub mod rtsp;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

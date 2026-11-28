@@ -8,3 +8,4 @@ third_party/virtual-display-rs/*
 !third_party/virtual-display-rs/rust
 third_party/virtual-display-rs/rust/*
 !third_party/virtual-display-rs/rust/driver-ipc
+third_party/libclang/
