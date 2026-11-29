@@ -57,10 +57,57 @@ release, installs its certificate, and runs the MSI silently. The driver may
 require `bcdedit /set testsigning on` and a reboot before the IPC pipe
 `\\.\pipe\virtualdisplaydriver` appears.
 
+## Streaming via Sunshine + Moonlight (recommended path)
+
+`rustfast` does not reimplement the GameStream protocol. It launches the
+installed **Moonlight** client against a stock **Sunshine** host:
+
+- **Host**: install [Sunshine](https://github.com/LizardByte/Sunshine), open
+  the Web UI at `https://localhost:47990` and pair once with a PIN.
+- **Client**: install Moonlight Game Streaming, join the same Tailscale
+  tailnet, then run:
+
+  ```bat
+  cargo run -p client-gui --bin rustfast-stream -- 100.x.y.z --bitrate 30 --fps 60 --app Desktop
+  ```
+
+  Flags mirror `moonlight stream --help` (`--bitrate` Mbps, `--fps`,
+  `--app`, `--height 720|1080`, `--moonlight <path>`).
+
+- **Tailscale**: use the host's `100.x.y.z` address — no app-level tunnel
+  config needed. Verify the path first:
+
+  ```bat
+  cargo run -p client-gui --bin tailscale-check -- 100.x.y.z
+  ```
+
+  Direct P2P is preferred but cannot be forced; if only DERP is available try
+  UPnP/NAT-PMP, UDP 41641 inbound, IPv6, then a peer relay.
+
+### Sunshine ports (defaults)
+
+| Port | Proto | Purpose |
+|---|---|---|
+| 47984 | TCP | HTTPS pairing/control |
+| 47989 | TCP | HTTP control |
+| 48010 | TCP | RTSP session setup |
+| 47998 | UDP | Video |
+| 47999 | UDP | Control (ENet) |
+| 48000 | UDP | Audio |
+| 47990 | TCP | Web UI |
+
+### Experimental: custom UDP path
+
+`udp_video_decode_loop` + `examples/loopback-stream.rs` remain for local
+capture→encode→decode experiments. They are NOT Sunshine-compatible and are
+kept only as a diagnostic/loopback tool.
+
 ## Status / roadmap
 
-Working: DXGI capture, NVENC encode (~6.4 ms @1080p), UDP transport,
-ffmpeg decode/render, libfw + SFTP transfer wrappers, latency diagnostics.
+Working: DXGI capture, NVENC encode (~6.4 ms @1080p), custom UDP loopback
+(experimental), libfw + SFTP transfer wrappers, latency diagnostics,
+Moonlight launcher, Tailscale path checker.
 
-Missing: encryption/auth, signaling/ID-based pairing, input injection,
-virtual-display driver deployment, reconnect/jitter handling.
+Missing: native GameStream protocol (deliberately delegated to stock
+Sunshine+Moonlight due to GPL-3.0 licensing), virtual-display driver
+deployment, input forwarding in the custom path.
