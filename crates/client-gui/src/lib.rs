@@ -221,3 +221,79 @@ pub fn udp_video_decode_loop(
         }
     }
 }
+
+/// Tailscale path classification, shared by `tailscale-check` and `relay-check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    Direct,
+    Derp,
+    PeerRelay,
+    Unknown,
+}
+
+/// Classify `tailscale ping` output by its LAST `pong ... via` line —
+/// earlier pongs may traverse DERP while the path settles; the final pong
+/// is authoritative.
+pub fn classify_ping(output: &str) -> PathKind {
+    let mut last = None;
+    for line in output.lines() {
+        if !line.contains("pong") {
+            continue;
+        }
+        let Some(idx) = line.find("via") else { continue };
+        let rest = line[idx + 3..].trim_start();
+        let token = rest.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+        last = Some(if token.starts_with("DERP") {
+            PathKind::Derp
+        } else if token.starts_with("peer-relay") || token.starts_with("peer-relax") {
+            PathKind::PeerRelay
+        } else if !token.is_empty() {
+            PathKind::Direct
+        } else {
+            PathKind::Unknown
+        });
+    }
+    last.unwrap_or(PathKind::Unknown)
+}
+
+#[cfg(test)]
+mod ping_tests {
+    use super::*;
+
+    #[test]
+    fn direct_via_ip_port() {
+        assert_eq!(classify_ping("pong from h (100.64.1.2) via 203.0.113.5:41641 in 12ms
+"), PathKind::Direct);
+    }
+    #[test]
+    fn relay_only_is_relay() {
+        assert_eq!(classify_ping("pong from h via DERP(fra) in 40ms
+"), PathKind::Derp);
+    }
+    #[test]
+    fn peer_relay() {
+        assert_eq!(classify_ping("pong from h via peer-relay(ams) in 30ms
+"), PathKind::PeerRelay);
+    }
+    #[test]
+    fn timeouts_only_unknown() {
+        assert_eq!(classify_ping("timeout
+no reply
+"), PathKind::Unknown);
+    }
+    #[test]
+    fn last_pong_wins() {
+        assert_eq!(classify_ping("pong via DERP(fra) in 40ms
+pong via 203.0.113.5:41641 in 12ms
+"), PathKind::Direct);
+        assert_eq!(classify_ping("pong via 203.0.113.5:41641 in 12ms
+pong via DERP(fra) in 40ms
+"), PathKind::Derp);
+    }
+    #[test]
+    fn ignores_non_pong_via() {
+        assert_eq!(classify_ping("log via DERP(fra) mention
+pong via 1.2.3.4:5 in 9ms
+"), PathKind::Direct);
+    }
+}

@@ -81,7 +81,14 @@ installed **Moonlight** client against a stock **Sunshine** host:
 
   ```bat
   cargo run -p client-gui --bin tailscale-check -- 100.x.y.z
+  cargo run -p client-gui --bin relay-check -- 100.x.y.z
   ```
+
+  `relay-check` reports the Tailscale path type plus reachability of
+  Sunshine's TCP ports (47984/47989/48010) and best-effort UDP sends
+  (47998/47999/48000 — a sent packet does NOT prove the port is open).
+  It is a diagnostic aid only; exit code is non-zero if any TCP port is
+  unreachable or the path can't be classified.
 
   Direct P2P is preferred but cannot be forced; if only DERP is available try
   UPnP/NAT-PMP, UDP 41641 inbound, IPv6, then a peer relay.

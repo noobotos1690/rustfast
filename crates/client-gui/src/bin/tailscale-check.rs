@@ -7,40 +7,9 @@
 //!   via peer-relay(...)  -> peer relay
 //!   via <ip:port>/<host> -> direct path
 
+use client_gui::{classify_ping, PathKind};
 use std::process::Command;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PathKind {
-    Direct,
-    Derp,
-    PeerRelay,
-    Unknown,
-}
-
-/// Classify `tailscale ping` output by its LAST `pong ... via` line.
-/// Earlier pongs may traverse DERP while the path is still settling; the
-/// final pong is the authoritative path.
-pub fn classify_ping(output: &str) -> PathKind {
-    let mut last: Option<PathKind> = None;
-    for line in output.lines() {
-        if !line.contains("pong") {
-            continue;
-        }
-        let Some(idx) = line.find("via") else { continue };
-        let rest = line[idx + 3..].trim_start();
-        let token = rest.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
-        last = Some(if token.starts_with("DERP") {
-            PathKind::Derp
-        } else if token.starts_with("peer-relay") || token.starts_with("peer-relax") {
-            PathKind::PeerRelay
-        } else if !token.is_empty() {
-            PathKind::Direct
-        } else {
-            PathKind::Unknown
-        });
-    }
-    last.unwrap_or(PathKind::Unknown)
-}
 
 fn run(args: &[&str]) -> Result<String, String> {
     let out = Command::new("tailscale")
@@ -118,50 +87,5 @@ fn main() {
             }
         }
         Err(e) => eprintln!("error: ping failed: {e}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn direct_via_ip_port() {
-        let out = "pong from host (100.64.1.2) via 203.0.113.5:41641 in 12ms\n";
-        assert_eq!(classify_ping(out), PathKind::Direct);
-    }
-
-    #[test]
-    fn relay_only_output_is_relay() {
-        let out = "pong from host (100.64.1.2) via DERP(fra) in 40ms\n";
-        assert_eq!(classify_ping(out), PathKind::Derp);
-    }
-
-    #[test]
-    fn peer_relay() {
-        let out = "pong from host (100.64.1.2) via peer-relay(ams) in 30ms\n";
-        assert_eq!(classify_ping(out), PathKind::PeerRelay);
-    }
-
-    #[test]
-    fn timeouts_only_is_unknown() {
-        assert_eq!(classify_ping("timeout\nno reply\n"), PathKind::Unknown);
-    }
-
-    #[test]
-    fn last_pong_wins() {
-        // Path settles: early DERP pong, later direct pong -> Direct.
-        let out = "pong from host via DERP(fra) in 40ms\npong from host via 203.0.113.5:41641 in 12ms\n";
-        assert_eq!(classify_ping(out), PathKind::Direct);
-        // And the reverse: direct then relayed -> Derp.
-        let out2 = "pong from host via 203.0.113.5:41641 in 12ms\npong from host via DERP(fra) in 40ms\n";
-        assert_eq!(classify_ping(out2), PathKind::Derp);
-    }
-
-    #[test]
-    fn ignores_non_pong_via_lines() {
-        // 'via' in non-pong context must not count.
-        let out = "some log via DERP(fra) mention\npong from host via 1.2.3.4:5 in 9ms\n";
-        assert_eq!(classify_ping(out), PathKind::Direct);
     }
 }
