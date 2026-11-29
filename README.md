@@ -69,10 +69,12 @@ installed **Moonlight** client against a stock **Sunshine** host:
 
   ```bat
   cargo run -p client-gui --bin rustfast-stream -- 100.x.y.z --bitrate 30 --fps 60 --app Desktop
+  # --bitrate is Mbps (1-500); Moonlight receives Kbps (30 -> 30000)
   ```
 
-  Flags mirror `moonlight stream --help` (`--bitrate` Mbps, `--fps`,
-  `--app`, `--height 720|1080`, `--moonlight <path>`).
+  Flags wrap `moonlight stream` (`--fps`, `--app`, `--height 720|1080`,
+  `--moonlight <path>`). `--bitrate` is Mbps here but Kbps for Moonlight —
+  the launcher converts (valid range 500-500000 Kbps).
 
 - **Tailscale**: use the host's `100.x.y.z` address — no app-level tunnel
   config needed. Verify the path first:
